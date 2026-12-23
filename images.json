@@ -1,0 +1,9 @@
+{
+  "whatsapp": "dock.mau.dev/mautrix/whatsapp:latest",
+  "telegram": "dock.mau.dev/mautrix/telegram:latest",
+  "discord": "dock.mau.dev/mautrix/discord:megadiscord",
+  "slack": "dock.mau.dev/mautrix/slack:latest",
+  "meta": "dock.mau.dev/mautrix/meta:latest",
+  "instagram": "dock.mau.dev/mautrix/meta:ig-latest",
+  "twitter": "dock.mau.dev/mautrix/twitter:latest"
+}
