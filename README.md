@@ -1,6 +1,7 @@
 # mautrix-mirror
 
-Unmodified copies of [mautrix](https://github.com/mautrix) bridge images on GHCR.
+Unmodified copies of [mautrix](https://github.com/mautrix) bridge images on GHCR, and
+one [patched image](#patched-image).
 The upstream registry, `dock.mau.dev`, deletes old builds of a moving tag within
 days, so a deployment pinned to a digest can stop being pullable. These copies stay.
 
@@ -19,6 +20,20 @@ their original digests, and reads every layer back for amd64 and arm64. Only whe
 new images have passed do the `latest` tags move to them. `upstream-` tags are never
 overwritten or deleted, so `latest` plus its digest is safe to pin and to follow with
 Renovate.
+
+## Patched image
+
+`ghcr.io/bierdav/mautrix-mirror/whatsapp-patched` is not an unmodified copy. It is
+the mirrored `whatsapp` image with its binary rebuilt from the same upstream commit
+plus the patches in `patched/whatsapp`:
+
+- `group-name-suffix.patch` adds the `group_name_suffix` option, a suffix such as
+  ` (WA)` on the Matrix room names of groups and communities. Upstream's
+  `displayname_template` covers only contacts.
+
+The workflow rebuilds it after mirroring whenever the upstream image or a patch
+changed, starts it on both architectures, and only then moves `latest`. If a patch no
+longer applies, the run fails and `latest` stays on the last good build.
 
 The images are the work of the mautrix authors under the licenses of their
 repositories. This is not an official mautrix project.
