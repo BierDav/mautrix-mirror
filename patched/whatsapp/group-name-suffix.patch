@@ -1,0 +1,200 @@
+diff --git a/pkg/connector/chatinfo.go b/pkg/connector/chatinfo.go
+index 2857603..fdac636 100644
+--- a/pkg/connector/chatinfo.go
++++ b/pkg/connector/chatinfo.go
+@@ -305,7 +305,7 @@ func (wa *WhatsAppClient) wrapGroupInfo(ctx context.Context, info *types.GroupIn
+ 	)
+ 	syncAllMembers := wa.Main.Config.MaxMemberSync < 0 || len(info.Participants) < wa.Main.Config.MaxMemberSync
+ 	wrapped := &bridgev2.ChatInfo{
+-		Name:  ptr.Ptr(info.Name),
++		Name:  ptr.Ptr(wa.Main.Config.FormatGroupName(info.Name)),
+ 		Topic: ptr.Ptr(info.Topic),
+ 		Members: &bridgev2.ChatMemberList{
+ 			IsFull:           !info.IsIncognito && !info.IsParent && syncAllMembers,
+@@ -390,7 +390,7 @@ func (wa *WhatsAppClient) wrapGroupInfoChange(ctx context.Context, evt *events.G
+ 	if evt.Name != nil || evt.Topic != nil || evt.Ephemeral != nil || evt.Unlink != nil || evt.Link != nil {
+ 		changes = &bridgev2.ChatInfo{}
+ 		if evt.Name != nil {
+-			changes.Name = &evt.Name.Name
++			changes.Name = ptr.Ptr(wa.Main.Config.FormatGroupName(evt.Name.Name))
+ 		}
+ 		if evt.Topic != nil {
+ 			changes.Topic = &evt.Topic.Topic
+diff --git a/pkg/connector/config.go b/pkg/connector/config.go
+index b6ba445..85bcf5e 100644
+--- a/pkg/connector/config.go
++++ b/pkg/connector/config.go
+@@ -32,6 +32,7 @@ type Config struct {
+ 	ProxyOnlyLogin bool `yaml:"proxy_only_login"`
+ 
+ 	DisplaynameTemplate string `yaml:"displayname_template"`
++	GroupNameSuffix     string `yaml:"group_name_suffix"`
+ 
+ 	CallStartNotices            bool          `yaml:"call_start_notices"`
+ 	IdentityChangeNotices       bool          `yaml:"identity_change_notices"`
+@@ -110,6 +111,7 @@ func upgradeConfig(helper up.Helper) {
+ 	helper.Copy(up.Bool, "proxy_only_login")
+ 
+ 	helper.Copy(up.Str, "displayname_template")
++	helper.Copy(up.Str, "group_name_suffix")
+ 
+ 	helper.Copy(up.Bool, "call_start_notices")
+ 	helper.Copy(up.Bool, "identity_change_notices")
+@@ -150,6 +152,25 @@ func upgradeConfig(helper up.Helper) {
+ 	helper.Copy(up.Bool, "history_sync", "backwards_on_demand")
+ }
+ 
++// FormatGroupName returns the Matrix room name for a WhatsApp group or community name.
++func (c *Config) FormatGroupName(name string) string {
++	if name == "" {
++		return ""
++	}
++	return name + c.GroupNameSuffix
++}
++
++// ParseGroupName is the inverse of FormatGroupName: it removes the suffix from a Matrix room name,
++// so that renaming a room or creating a group from Matrix never sends the suffix to WhatsApp.
++func (c *Config) ParseGroupName(name string) string {
++	suffix := strings.TrimSpace(c.GroupNameSuffix)
++	trimmed, found := strings.CutSuffix(strings.TrimSpace(name), suffix)
++	if suffix == "" || !found {
++		return name
++	}
++	return strings.TrimSpace(trimmed)
++}
++
+ type DisplaynameParams struct {
+ 	types.ContactInfo
+ 	Phone string
+diff --git a/pkg/connector/example-config.yaml b/pkg/connector/example-config.yaml
+index 3d92318..c09c85a 100644
+--- a/pkg/connector/example-config.yaml
++++ b/pkg/connector/example-config.yaml
+@@ -15,6 +15,9 @@ proxy_only_login: false
+ # {{.RedactedPhone}} - phone number with middle digits replaced by "∙"
+ # {{.FullName}}      - Name you set in the contacts list
+ displayname_template: '{{or .BusinessName .PushName .Phone .RedactedPhone "Unknown user"}} (WA)'
++# Suffix added to the Matrix room names of WhatsApp groups and communities, e.g. ' (WA)'.
++# It's removed again when renaming a group from Matrix.
++group_name_suffix: ''
+ 
+ # Should incoming calls send a message to the Matrix room?
+ call_start_notices: true
+diff --git a/pkg/connector/groupname_test.go b/pkg/connector/groupname_test.go
+new file mode 100644
+index 0000000..9e08e49
+--- /dev/null
++++ b/pkg/connector/groupname_test.go
+@@ -0,0 +1,60 @@
++package connector
++
++import (
++	"context"
++	"testing"
++
++	"go.mau.fi/whatsmeow/types"
++	"go.mau.fi/whatsmeow/types/events"
++	"gopkg.in/yaml.v3"
++)
++
++func TestGroupNameSuffix(t *testing.T) {
++	for _, tc := range []struct{ suffix, name, room string }{
++		{"", "Family", "Family"},
++		{"", "Family (WA)", "Family (WA)"},
++		{" (WA)", "Family", "Family (WA)"},
++		{" (WA)", "", ""},
++	} {
++		cfg := &Config{GroupNameSuffix: tc.suffix}
++		if got := cfg.FormatGroupName(tc.name); got != tc.room {
++			t.Errorf("FormatGroupName(%q) with suffix %q = %q, want %q", tc.name, tc.suffix, got, tc.room)
++		}
++		if got := cfg.ParseGroupName(tc.room); got != tc.name {
++			t.Errorf("ParseGroupName(%q) with suffix %q = %q, want %q", tc.room, tc.suffix, got, tc.name)
++		}
++	}
++	cfg := &Config{GroupNameSuffix: " (WA)"}
++	for room, want := range map[string]string{
++		"Family": "Family", "Family(WA)": "Family", "Family (WA) ": "Family", " (WA)": "", "(WA)": "", "(WA) news": "(WA) news",
++	} {
++		if got := cfg.ParseGroupName(room); got != want {
++			t.Errorf("ParseGroupName(%q) = %q, want %q", room, got, want)
++		}
++	}
++}
++
++func TestGroupInfoUsesSuffix(t *testing.T) {
++	wa := &WhatsAppClient{Main: &WhatsAppConnector{Config: Config{GroupNameSuffix: " (WA)"}}}
++	name := types.GroupName{Name: "Family"}
++	if got := *wa.wrapGroupInfo(context.Background(), &types.GroupInfo{GroupName: name}).Name; got != "Family (WA)" {
++		t.Errorf("group sync: name = %q", got)
++	}
++	change := wa.wrapGroupInfoChange(context.Background(), &events.GroupInfo{Name: &name})
++	if got := *change.ChatInfo.Name; got != "Family (WA)" {
++		t.Errorf("group rename: name = %q", got)
++	}
++	if name.Name != "Family" {
++		t.Errorf("the WhatsApp event was modified: %q", name.Name)
++	}
++}
++
++func TestExampleConfigGroupNameSuffix(t *testing.T) {
++	var cfg Config
++	if err := yaml.Unmarshal([]byte(ExampleConfig), &cfg); err != nil {
++		t.Fatal(err)
++	}
++	if cfg.GroupNameSuffix != "" {
++		t.Errorf("default suffix = %q, want none", cfg.GroupNameSuffix)
++	}
++}
+diff --git a/pkg/connector/handlematrix.go b/pkg/connector/handlematrix.go
+index 69d886f..9f65682 100644
+--- a/pkg/connector/handlematrix.go
++++ b/pkg/connector/handlematrix.go
+@@ -508,18 +508,23 @@ func (wa *WhatsAppClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev
+ 
+ 	if msg.Portal.RoomType == database.RoomTypeDM {
+ 		return false, fmt.Errorf("cannot set room name for DM")
+-	} else if msg.Content.Name == "" {
++	}
++	groupName := wa.Main.Config.ParseGroupName(msg.Content.Name)
++	if groupName == "" {
+ 		return false, ErrEmptyGroupName
+ 	}
+ 
+ 	defer wa.mcTrack(msg, time.Now(), &retErr)
+-	err = wa.Client.SetGroupName(ctx, portalJID, msg.Content.Name)
++	err = wa.Client.SetGroupName(ctx, portalJID, groupName)
+ 	if err != nil {
+ 		return false, wrapWhatsAppError(err)
+ 	}
+ 
+ 	msg.Portal.Name = msg.Content.Name
+ 	msg.Portal.NameSet = true
++	// Put the suffix back if the new Matrix name doesn't have it. This does nothing if the name is unchanged.
++	//lint:ignore SA1019 there is no other way to correct the name of the room
++	msg.Portal.Internal().UpdateName(ctx, wa.Main.Config.FormatGroupName(groupName), nil, time.Time{}, false)
+ 
+ 	return true, nil
+ }
+diff --git a/pkg/connector/startchat.go b/pkg/connector/startchat.go
+index 565cf5d..1a496be 100644
+--- a/pkg/connector/startchat.go
++++ b/pkg/connector/startchat.go
+@@ -258,7 +258,7 @@ func (wa *WhatsAppClient) getContactList(ctx context.Context, filter string, onl
+ 
+ func (wa *WhatsAppClient) CreateGroup(ctx context.Context, params *bridgev2.GroupCreateParams) (*bridgev2.CreateChatResponse, error) {
+ 	req := whatsmeow.ReqCreateGroup{
+-		Name:         ptr.Val(params.Name).Name,
++		Name:         wa.Main.Config.ParseGroupName(ptr.Val(params.Name).Name),
+ 		Participants: make([]types.JID, len(params.Participants)),
+ 	}
+ 	for i, participant := range params.Participants {
+@@ -341,7 +341,7 @@ func (wa *WhatsAppClient) CreateGroup(ctx context.Context, params *bridgev2.Grou
+ 	if params.RoomID != "" {
+ 		err = portal.UpdateMatrixRoomID(ctx, params.RoomID, bridgev2.UpdateMatrixRoomIDParams{
+ 			SyncDBMetadata: func() {
+-				portal.Name = req.Name
++				portal.Name = ptr.Val(params.Name).Name
+ 				portal.NameSet = true
+ 				portal.ParentKey = ptr.Val(params.Parent)
+ 				if avatarBytes != nil {
