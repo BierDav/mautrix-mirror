@@ -81,45 +81,63 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Look for a finished build
+      - name: Compare with the published image
         id: plan
         run: |
           set -euo pipefail
-          digest="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$BASE:latest" | jq -er .digest)"
-          patches="$(cat patched/whatsapp/* | sha256sum | cut -c1-12)"
-          upstream="${digest#sha256:}"
-          tag="upstream-${upstream:0:12}-patches-$patches"
-          echo "base=$BASE@$digest" >> "$GITHUB_OUTPUT"
+          digest() { docker buildx imagetools inspect --format '{{json .Manifest}}' "$1" | jq -er .digest; }
+          base="$(digest "$BASE:latest")"
+          upstream="${base#sha256:}"
+          tag="upstream-${upstream:0:12}-patches-$(cat patched/whatsapp/* | sha256sum | cut -c1-12)"
+          echo "base=$BASE@$base" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if [ "$GITHUB_EVENT_NAME" != pull_request ] && docker buildx imagetools inspect "$IMAGE:$tag" >/dev/null 2>&1; then
-            echo "Unchanged: $tag"
-          else
+          built="$(digest "$IMAGE:$tag" 2>/dev/null || true)"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ -z "$built" ]; then
             echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "offer=true" >> "$GITHUB_OUTPUT"
+          elif [ "$built" != "$(digest "$IMAGE:latest" 2>/dev/null || true)" ]; then
+            echo "offer=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Unchanged: $tag"
           fi
       # Only to start the arm64 binary once; it is cross-compiled.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        if: steps.plan.outputs.build
+        if: steps.plan.outputs.offer
         with:
           platforms: arm64
-      - name: Build and test both architectures
+      - name: Build
         if: steps.plan.outputs.build
-        env:
-          UPSTREAM: ${{ steps.plan.outputs.base }}
-        run: |
-          set -euo pipefail
-          for arch in amd64 arm64; do
-            docker buildx build --load --platform "linux/$arch" --build-arg "BASE=$UPSTREAM" -t "smoke:$arch" patched/whatsapp
-            docker run --rm --platform "linux/$arch" --entrypoint /bin/sh "smoke:$arch" -euc '
-              mautrix-whatsapp --version
-              mautrix-whatsapp -e -c /tmp/config.yaml
-              grep group_name_suffix /tmp/config.yaml'
-          done
-      - name: Publish
-        if: steps.plan.outputs.build && github.event_name != 'pull_request'
         env:
           UPSTREAM: ${{ steps.plan.outputs.base }}
           TAG: ${{ steps.plan.outputs.tag }}
         run: |
-          docker buildx build --push --provenance=false --platform linux/amd64,linux/arm64 --build-arg "BASE=$UPSTREAM" \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            -t "$IMAGE:$TAG" -t "$IMAGE:latest" patched/whatsapp
+          set -euo pipefail
+          build() { docker buildx build --provenance=false --build-arg "BASE=$UPSTREAM" "$@" patched/whatsapp; }
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            for arch in amd64 arm64; do build --load --platform "linux/$arch" -t "test:$arch"; done
+          else
+            build --push --platform linux/amd64,linux/arm64 -t "$IMAGE:$TAG" \
+              --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+          fi
+      - name: Start both architectures, then move latest
+        if: steps.plan.outputs.offer
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            image="test:$arch"
+            if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+              image="$IMAGE:$TAG"
+              docker pull -q --platform "linux/$arch" "$image"
+            fi
+            docker run --rm --platform "linux/$arch" --entrypoint /bin/sh "$image" -euc '
+              uname -m
+              mautrix-whatsapp --version
+              mautrix-whatsapp -e -c /tmp/config.yaml
+              grep group_name_suffix /tmp/config.yaml'
+          done
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$TAG"
+          fi
