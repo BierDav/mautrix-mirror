@@ -30,6 +30,11 @@ plus the patches in `patched/whatsapp`:
 - `group-name-suffix.patch` adds the `group_name_suffix` option, a suffix such as
   ` (WA)` on the Matrix room names of groups and communities. Upstream's
   `displayname_template` covers only contacts.
+- `receiver-name.patch` resolves a private room's name from its receiving
+  login's contacts. Two accounts can share one WhatsApp ghost but have
+  different names for that number. The bridge checks existing room names
+  on startup and updates bot-managed titles when contacts change. It skips
+  groups, manually named rooms and rooms with additional participants.
 
 The workflow rebuilds it after mirroring whenever the upstream image or a patch
 changed, starts it on both architectures, and only then moves `latest`. If a patch no

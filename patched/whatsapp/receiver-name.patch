@@ -1,0 +1,371 @@
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index 5e93a2a..015cc78 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -410,6 +410,7 @@ func (wa *WhatsAppClient) startLoops() {
+ 	ctx = wa.UserLogin.Log.WithContext(ctx)
+ 	go wa.historySyncLoop(ctx)
+ 	go wa.ghostResyncLoop(ctx)
++	go wa.refreshDMNames(ctx)
+ 	if mrc := wa.Main.Config.HistorySync.MediaRequests; mrc.AutoRequestMedia && mrc.RequestMethod == MediaRequestMethodLocalTime {
+ 		go wa.mediaRequestLoop(ctx)
+ 	}
+diff --git a/pkg/connector/dmname.go b/pkg/connector/dmname.go
+new file mode 100644
+index 0000000..5c9c99c
+--- /dev/null
++++ b/pkg/connector/dmname.go
+@@ -0,0 +1,88 @@
++package connector
++
++import (
++	"context"
++	"time"
++
++	"go.mau.fi/whatsmeow/types"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/database"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++
++	"go.mau.fi/mautrix-whatsapp/pkg/waid"
++)
++
++var _ bridgev2.DMNameProvider = (*WhatsAppClient)(nil)
++
++// DMName resolves LID and phone contacts using only the receiving login.
++// A missing store must never fall back to another login's ghost name.
++func (wa *WhatsAppClient) DMName(ctx context.Context, user networkid.UserID) string {
++	if wa.Client == nil || user == "" {
++		return ""
++	}
++	jid := waid.ParseUserID(user)
++	if jid.Server == types.HiddenUserServer {
++		pn, err := wa.GetStore().LIDs.GetPNForLID(ctx, jid)
++		if err != nil {
++			return ""
++		}
++		if !pn.IsEmpty() {
++			jid = pn
++		}
++	}
++	contact, err := wa.GetStore().Contacts.GetContact(ctx, jid)
++	if err != nil || (jid.Server != types.DefaultUserServer && contact.FullName == "" && contact.BusinessName == "" && contact.PushName == "") {
++		return ""
++	}
++	return *wa.contactToUserInfo(ctx, jid, contact, "", false).Name
++}
++
++func (wa *WhatsAppClient) refreshDMNames(ctx context.Context) {
++	if !wa.Main.Bridge.Config.PrivateChatPortalMeta {
++		return
++	}
++	rows, err := wa.Main.Bridge.DB.Portal.GetAllWithMXID(ctx)
++	if err != nil {
++		wa.UserLogin.Log.Warn().Msg("Unable to load private chat titles")
++		return
++	}
++	ticker := time.NewTicker(100 * time.Millisecond)
++	defer ticker.Stop()
++	for _, row := range rows {
++		if row.Receiver != wa.UserLogin.ID || row.RoomType != database.RoomTypeDM || row.NameIsCustom {
++			continue
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++		}
++		portal, err := wa.Main.Bridge.GetExistingPortalByKey(ctx, row.PortalKey)
++		if err == nil && portal != nil {
++			err = portal.RefreshDMName(ctx, wa.UserLogin.ID)
++		}
++		if err != nil {
++			wa.UserLogin.Log.Warn().Msg("Could not refresh a private chat title")
++		}
++	}
++}
++
++// The contact may have changed to a name already on the shared ghost. In
++// that case the normal ghost update won't trigger a portal refresh.
++func (wa *WhatsAppClient) syncContact(jid types.JID) {
++	wa.syncGhost(jid, "contact event", nil)
++	ctx := wa.Main.Bridge.BackgroundCtx
++	alt, _ := wa.GetStore().GetAltJID(ctx, jid)
++	for _, target := range []types.JID{jid, alt} {
++		if target.IsEmpty() {
++			continue
++		}
++		portal, err := wa.Main.Bridge.GetDMPortal(ctx, wa.UserLogin.ID, waid.MakeUserID(target))
++		if err == nil && portal != nil {
++			err = portal.RefreshDMName(ctx, wa.UserLogin.ID)
++		}
++		if err != nil {
++			wa.UserLogin.Log.Warn().Msg("Unable to refresh a contact title")
++		}
++	}
++}
+diff --git a/pkg/connector/dmname_test.go b/pkg/connector/dmname_test.go
+new file mode 100644
+index 0000000..3eca12c
+--- /dev/null
++++ b/pkg/connector/dmname_test.go
+@@ -0,0 +1,49 @@
++package connector
++
++import (
++	"context"
++	"testing"
++
++	"go.mau.fi/whatsmeow"
++	"go.mau.fi/whatsmeow/store"
++	"go.mau.fi/whatsmeow/types"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++)
++
++type testContacts struct {
++	store.ContactStore
++	store.LIDStore
++	name string
++}
++
++func (c testContacts) GetPNForLID(context.Context, types.JID) (types.JID, error) {
++	return types.NewJID("1234567890", types.DefaultUserServer), nil
++}
++func (c testContacts) GetLIDForPN(context.Context, types.JID) (types.JID, error) {
++	return types.NewJID("456", types.HiddenUserServer), nil
++}
++func (c testContacts) GetContact(_ context.Context, jid types.JID) (types.ContactInfo, error) {
++	if jid.Server == types.DefaultUserServer {
++		return types.ContactInfo{FullName: c.name, Found: true}, nil
++	}
++	return types.ContactInfo{PushName: "Public", Found: true}, nil
++}
++
++func TestLoginScopedContactName(t *testing.T) {
++	main := &WhatsAppConnector{Config: Config{DisplaynameTemplate: "{{or .FullName .PushName .Phone}} (WA)"}}
++	if err := main.Config.PostProcess(); err != nil {
++		t.Fatal(err)
++	}
++	for _, name := range []string{"First contact", "Second contact", ""} {
++		book := testContacts{name: name}
++		client := &WhatsAppClient{Main: main, Client: &whatsmeow.Client{Store: &store.Device{Contacts: book, LIDs: book}}}
++		if name == "" {
++			name = "Public"
++		}
++		for _, user := range []networkid.UserID{"lid-456", "1234567890"} {
++			if actual := client.DMName(context.Background(), user); actual != name+" (WA)" {
++				t.Errorf("wrong contact for %s: %s", user, actual)
++			}
++		}
++	}
++}
+diff --git a/pkg/connector/handlewhatsapp.go b/pkg/connector/handlewhatsapp.go
+index 601fbd1..04afaf6 100644
+--- a/pkg/connector/handlewhatsapp.go
++++ b/pkg/connector/handlewhatsapp.go
+@@ -184,7 +184,7 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
+ 		}
+ 		go wa.syncGhost(wa.JID.ToNonAD(), "push name setting", nil)
+ 	case *events.Contact:
+-		go wa.syncGhost(evt.JID, "contact event", nil)
++		go wa.syncContact(evt.JID)
+ 	case *events.PushName:
+ 		go wa.syncGhost(evt.JID, "push name event", nil)
+ 	case *events.BusinessName:
+diff --git a/vendor/maunium.net/go/mautrix/bridgev2/portal.go b/vendor/maunium.net/go/mautrix/bridgev2/portal.go
+index 9b02933..39afe4b 100644
+--- a/vendor/maunium.net/go/mautrix/bridgev2/portal.go
++++ b/vendor/maunium.net/go/mautrix/bridgev2/portal.go
+@@ -5693,7 +5693,13 @@ func (portal *Portal) UpdateInfoFromGhost(ctx context.Context, ghost *Ghost) (ch
+ 			return
+ 		}
+ 	}
+-	changed = portal.updateName(ctx, ghost.Name, nil, time.Time{}, false) || changed
++	// A ghost is shared between logins. Its last display name can come
++	// from a different address book, even for an existing private room.
++	if portal.Receiver != "" {
++		changed = portal.updateReceiverName(ctx, false) || changed
++	} else {
++		changed = portal.updateName(ctx, ghost.Name, nil, time.Time{}, false) || changed
++	}
+ 	// Don't change avatar if the ghost avatar upload failed (has ID, but no MXC and AvatarSet is false)
+ 	if ghost.AvatarMXC != "" || ghost.AvatarSet || ghost.AvatarID == "" {
+ 		changed = portal.updateAvatar(ctx, &Avatar{
+diff --git a/vendor/maunium.net/go/mautrix/bridgev2/receivername.go b/vendor/maunium.net/go/mautrix/bridgev2/receivername.go
+new file mode 100644
+index 0000000..050a939
+--- /dev/null
++++ b/vendor/maunium.net/go/mautrix/bridgev2/receivername.go
+@@ -0,0 +1,84 @@
++// This Source Code Form is subject to the terms of the Mozilla Public
++// License, v. 2.0. If a copy of the MPL was not distributed with this
++// file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++package bridgev2
++
++import (
++	"context"
++	"time"
++
++	"maunium.net/go/mautrix/bridgev2/database"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++	"maunium.net/go/mautrix/event"
++)
++
++type DMNameProvider interface {
++	DMName(context.Context, networkid.UserID) string
++}
++
++// RefreshDMName also checks Matrix. Older ghost updates could rename the
++// live room without saving the new name to the portal table.
++func (portal *Portal) RefreshDMName(ctx context.Context, receiver networkid.UserLoginID) error {
++	portal.roomCreateLock.Lock()
++	defer portal.roomCreateLock.Unlock()
++	if portal.Receiver == receiver && portal.updateReceiverName(ctx, true) {
++		return portal.Save(ctx)
++	}
++	return nil
++}
++
++func (portal *Portal) updateReceiverName(ctx context.Context, checkState bool) bool {
++	if portal.NameIsCustom || portal.RoomType != database.RoomTypeDM || portal.OtherUserID == "" || !portal.Bridge.Config.PrivateChatPortalMeta {
++		return false
++	}
++	login := portal.Bridge.GetCachedUserLoginByID(portal.Receiver)
++	if login == nil {
++		return false
++	}
++	provider, ok := login.Client.(DMNameProvider)
++	if !ok {
++		return false
++	}
++	name := provider.DMName(ctx, portal.OtherUserID)
++	if name == "" || (!checkState && portal.NameSet && portal.Name == name) {
++		return false
++	}
++	if portal.MXID != "" {
++		api, ok := portal.Bridge.Bot.(MatrixAPIWithArbitraryRoomState)
++		if !ok {
++			return false
++		}
++		state, err := api.GetStateEvent(ctx, portal.MXID, event.StateRoomName, "")
++		if err != nil || state == nil || state.Sender != api.GetMXID() {
++			return false
++		}
++		current, ok := state.Content.Parsed.(*event.RoomNameEventContent)
++		if !ok {
++			return false
++		}
++		if current.Name == name {
++			changed := portal.Name != name || !portal.NameSet
++			portal.Name, portal.NameSet = name, true
++			return changed
++		}
++		// Avoid disclosing a private address-book entry to additional members.
++		members, err := portal.Bridge.Matrix.GetMembers(ctx, portal.MXID)
++		if err != nil {
++			return false
++		}
++		owner := members[login.UserMXID]
++		if owner == nil || (owner.Membership != event.MembershipJoin && owner.Membership != event.MembershipInvite) {
++			return false
++		}
++		other := portal.Bridge.Matrix.FormatGhostMXID(portal.OtherUserID)
++		for user, member := range members {
++			if (member.Membership == event.MembershipJoin || member.Membership == event.MembershipInvite) &&
++				user != login.UserMXID && user != api.GetMXID() && user != other {
++				return false
++			}
++		}
++		portal.NameSet = false
++	}
++	return portal.updateName(ctx, name, nil, time.Time{}, true)
++}
+diff --git a/vendor/maunium.net/go/mautrix/bridgev2/receivername_test.go b/vendor/maunium.net/go/mautrix/bridgev2/receivername_test.go
+new file mode 100644
+index 0000000..b60479b
+--- /dev/null
++++ b/vendor/maunium.net/go/mautrix/bridgev2/receivername_test.go
+@@ -0,0 +1,82 @@
++package bridgev2
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"maunium.net/go/mautrix"
++	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
++	"maunium.net/go/mautrix/bridgev2/database"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++	"maunium.net/go/mautrix/event"
++	"maunium.net/go/mautrix/id"
++)
++
++type loginWithNames struct {
++	NetworkAPI
++	name string
++}
++
++func (l loginWithNames) DMName(context.Context, networkid.UserID) string { return l.name }
++
++type testBot struct {
++	MatrixAPI
++	state *event.Event
++	sent  []string
++}
++
++func (bot *testBot) GetMXID() id.UserID { return "@bot:test" }
++func (bot *testBot) GetStateEvent(context.Context, id.RoomID, event.Type, string) (*event.Event, error) {
++	return bot.state, nil
++}
++func (bot *testBot) SendState(_ context.Context, _ id.RoomID, _ event.Type, _ string, c *event.Content, _ time.Time) (*mautrix.RespSendEvent, error) {
++	bot.sent = append(bot.sent, c.Parsed.(*event.RoomNameEventContent).Name)
++	return &mautrix.RespSendEvent{}, nil
++}
++
++type nameMatrix struct {
++	MatrixConnector
++	members map[id.UserID]*event.MemberEventContent
++}
++
++func (m nameMatrix) GetMembers(context.Context, id.RoomID) (map[id.UserID]*event.MemberEventContent, error) {
++	return m.members, nil
++}
++func (m nameMatrix) FormatGhostMXID(networkid.UserID) id.UserID { return "@ghost:test" }
++
++func TestPrivateRoomNames(t *testing.T) {
++	bot := &testBot{}
++	bot.state = &event.Event{Sender: bot.GetMXID(), Content: event.Content{Parsed: &event.RoomNameEventContent{Name: "From second login"}}}
++	matrix := nameMatrix{members: map[id.UserID]*event.MemberEventContent{
++		"@first:test": {Membership: event.MembershipJoin}, "@ghost:test": {Membership: event.MembershipJoin}, bot.GetMXID(): {Membership: event.MembershipJoin},
++	}}
++	br := &Bridge{Matrix: matrix, Bot: bot, Config: &bridgeconfig.BridgeConfig{PrivateChatPortalMeta: true}, userLoginsByID: map[networkid.UserLoginID]*UserLogin{
++		"first":  {UserLogin: &database.UserLogin{UserMXID: "@first:test"}, Client: loginWithNames{name: "From first login"}},
++		"second": {UserLogin: &database.UserLogin{UserMXID: "@second:test"}, Client: loginWithNames{name: "From second login"}},
++	}}
++	p := &Portal{Bridge: br, Portal: &database.Portal{PortalKey: networkid.PortalKey{Receiver: "first"}, Name: "From first login", NameSet: true, OtherUserID: "same", RoomType: database.RoomTypeDM, MXID: "!private:test"}}
++	ctx := context.Background()
++	if !p.updateReceiverName(ctx, true) || len(bot.sent) != 1 || bot.sent[0] != "From first login" {
++		t.Fatal("stale live name must be repaired even if the cached name was correct")
++	}
++	bot.state.Content.Parsed = &event.RoomNameEventContent{Name: p.Name}
++	if p.updateReceiverName(ctx, true) {
++		t.Fatal("already correct")
++	}
++	bot.state.Content.Parsed = &event.RoomNameEventContent{Name: "Customized"}
++	bot.state.Sender = "@first:test"
++	p.updateReceiverName(ctx, true)
++	bot.state.Sender = bot.GetMXID()
++	p.NameIsCustom = true
++	p.updateReceiverName(ctx, true)
++	p.NameIsCustom = false
++	matrix.members["@someone:test"] = &event.MemberEventContent{Membership: event.MembershipInvite}
++	p.updateReceiverName(ctx, true)
++	delete(matrix.members, "@someone:test")
++	p.RoomType = database.RoomTypeDefault
++	p.updateReceiverName(ctx, true)
++	if len(bot.sent) != 1 {
++		t.Fatal("changed a manual, shared or group title")
++	}
++}

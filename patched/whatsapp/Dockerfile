@@ -18,7 +18,11 @@ RUN set -eu; \
     git fetch -q --depth 1 https://github.com/mautrix/whatsapp.git "$commit"; \
     git checkout -q FETCH_HEAD
 COPY *.patch /patches/
-RUN git apply --verbose /patches/*.patch
+# The DM title hook belongs to bridgev2, vendored from the upstream lockfile.
+RUN go mod vendor && git apply --verbose /patches/*.patch
+# Upstream declares Go 1.26 but uses encoding/json/v2. Omit only the
+# stdversion check on that dependency when running the new bridge tests.
+RUN go test -tags goolm -vet=atomic,bools,buildtag,directive,errorsas,ifaceassert,nilfunc,printf,stringintconv,tests maunium.net/go/mautrix/bridgev2
 RUN go test -tags goolm ./pkg/connector
 ARG TARGETPLATFORM
 RUN xx-apk add --no-cache gcc musl-dev
