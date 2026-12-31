@@ -35,6 +35,20 @@ plus the patches in `patched/whatsapp`:
   different names for that number. The bridge checks existing room names
   on startup and updates bot-managed titles when contacts change. It skips
   groups, manually named rooms and rooms with additional participants.
+- `retry-media.patch` makes old media arrive that WhatsApp's servers have deleted and
+  the phone uploads again on request:
+  - The phone's copy often isn't byte for byte the original, so upstream rejects it
+    with `hash of media ciphertext doesn't match`
+    ([mautrix/whatsapp#1106](https://github.com/mautrix/whatsapp/issues/1106)). The
+    patch accepts it when its MAC is valid, which takes the media key from the message.
+  - Notices say when the phone no longer has a file. Edits that report a failure carry
+    `io.github.bierdav.whatsapp.media_state`: `not_on_phone` (permanent) or `failed`.
+  - The outcome is kept in `whatsapp_media_backfill_request.status`: 200 bridged,
+    201 not on the phone, 202 unreadable, 100 to 102 requested again.
+  - `history_sync.media_requests.backlog_interval` (off by default) requests media that
+    is still missing again, one file per interval, at most three times each. It covers
+    failures from before this patch and requests lost in a restart. It applies to every
+    login of the bridge.
 
 The workflow rebuilds it after mirroring whenever the upstream image or a patch
 changed, starts it on both architectures, and only then moves `latest`. If a patch no

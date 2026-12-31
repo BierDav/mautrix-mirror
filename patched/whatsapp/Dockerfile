@@ -23,7 +23,7 @@ RUN go mod vendor && git apply --verbose /patches/*.patch
 # Upstream declares Go 1.26 but uses encoding/json/v2. Omit only the
 # stdversion check on that dependency when running the new bridge tests.
 RUN go test -tags goolm -vet=atomic,bools,buildtag,directive,errorsas,ifaceassert,nilfunc,printf,stringintconv,tests maunium.net/go/mautrix/bridgev2
-RUN go test -tags goolm ./pkg/connector
+RUN go test -tags goolm ./pkg/connector ./pkg/msgconv
 ARG TARGETPLATFORM
 RUN xx-apk add --no-cache gcc musl-dev
 # The same options as upstream's build (go version -m shows them).

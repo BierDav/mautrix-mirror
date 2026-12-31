@@ -1,0 +1,970 @@
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index 015cc78..4af2919 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -414,6 +414,7 @@ func (wa *WhatsAppClient) startLoops() {
+ 	if mrc := wa.Main.Config.HistorySync.MediaRequests; mrc.AutoRequestMedia && mrc.RequestMethod == MediaRequestMethodLocalTime {
+ 		go wa.mediaRequestLoop(ctx)
+ 	}
++	go wa.mediaBacklogLoop(ctx)
+ }
+ 
+ func (wa *WhatsAppClient) GetStore() *store.Device {
+diff --git a/pkg/connector/config.go b/pkg/connector/config.go
+index 85bcf5e..39c4334 100644
+--- a/pkg/connector/config.go
++++ b/pkg/connector/config.go
+@@ -72,6 +72,7 @@ type Config struct {
+ 			RequestMethod    MediaRequestMethod `yaml:"request_method"`
+ 			RequestLocalTime int                `yaml:"request_local_time"`
+ 			MaxAsyncHandle   int64              `yaml:"max_async_handle"`
++			BacklogInterval  time.Duration      `yaml:"backlog_interval"`
+ 		} `yaml:"media_requests"`
+ 
+ 		BackwardsOnDemand bool `yaml:"backwards_on_demand"`
+@@ -149,6 +150,7 @@ func upgradeConfig(helper up.Helper) {
+ 	helper.Copy(up.Str, "history_sync", "media_requests", "request_method")
+ 	helper.Copy(up.Int, "history_sync", "media_requests", "request_local_time")
+ 	helper.Copy(up.Int, "history_sync", "media_requests", "max_async_handle")
++	helper.Copy(up.Str|up.Int, "history_sync", "media_requests", "backlog_interval")
+ 	helper.Copy(up.Bool, "history_sync", "backwards_on_demand")
+ }
+ 
+diff --git a/pkg/connector/connector.go b/pkg/connector/connector.go
+index 28c4a29..14a7dc4 100644
+--- a/pkg/connector/connector.go
++++ b/pkg/connector/connector.go
+@@ -104,7 +104,7 @@ func (wa *WhatsAppConnector) Init(bridge *bridgev2.Bridge) {
+ 	wa.MsgConv.FetchURLPreviews = wa.Config.URLPreviews
+ 	if wa.Config.HistorySync.MediaRequests.AutoRequestMedia {
+ 		if wa.Config.HistorySync.MediaRequests.RequestMethod == MediaRequestMethodImmediate {
+-			wa.MsgConv.OldMediaSuffix = "Media will be requested from your phone automatically soon."
++			wa.MsgConv.OldMediaSuffix = "It was requested from your phone and will replace this notice if the phone still has it."
+ 		} else if wa.Config.HistorySync.MediaRequests.RequestMethod == MediaRequestMethodLocalTime {
+ 			wa.MsgConv.OldMediaSuffix = "Media will be requested from your phone automatically overnight."
+ 		}
+diff --git a/pkg/connector/events.go b/pkg/connector/events.go
+index d95e84f..43892fb 100644
+--- a/pkg/connector/events.go
++++ b/pkg/connector/events.go
+@@ -17,8 +17,10 @@
+ package connector
+ 
+ import (
++	"cmp"
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"slices"
+ 	"time"
+@@ -36,6 +38,7 @@ import (
+ 	"maunium.net/go/mautrix/event"
+ 	"maunium.net/go/mautrix/format"
+ 
++	"go.mau.fi/mautrix-whatsapp/pkg/connector/wadb"
+ 	"go.mau.fi/mautrix-whatsapp/pkg/msgconv"
+ 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
+ )
+@@ -522,6 +525,10 @@ type WAMediaRetry struct {
+ 	wa        *WhatsAppClient
+ 	senderLID types.JID
+ 	chatLID   types.JID
++
++	outcome       wadb.MediaBackfillRequestStatus
++	outcomeReason string
++	targetID      networkid.MessageID
+ }
+ 
+ func (evt *WAMediaRetry) GetType() bridgev2.RemoteEventType {
+@@ -565,6 +572,13 @@ func (evt *WAMediaRetry) makeErrorEdit(part *database.Message, meta *msgconv.Pre
+ 		MsgType: event.MsgNotice,
+ 		Body:    fmt.Sprintf("Failed to bridge media after re-requesting it from your phone: %v", err),
+ 	}
++	state := msgconv.MediaStateFailed
++	evt.outcomeReason = err.Error()
++	if errors.Is(err, whatsmeow.ErrMediaNotAvailableOnPhone) {
++		state = msgconv.MediaStateNotOnPhone
++		evt.outcome = wadb.MediaBackfillRequestStatusNotOnPhone
++		content.Body = fmt.Sprintf("Old %s. Not available: your phone doesn't have the file anymore.", cmp.Or(meta.TypeDescription, "media"))
++	}
+ 	if meta.FormattedBody != "" {
+ 		content.EnsureHasHTML()
+ 		content.Body += "\n\n" + meta.Body
+@@ -577,10 +591,23 @@ func (evt *WAMediaRetry) makeErrorEdit(part *database.Message, meta *msgconv.Pre
+ 			Part:    part,
+ 			Type:    event.EventMessage,
+ 			Content: content,
++			Extra:   map[string]any{msgconv.MediaStateField: state},
+ 		}},
+ 	}
+ }
+ 
++func (evt *WAMediaRetry) PostHandleWithResult(ctx context.Context, _ *bridgev2.Portal, res bridgev2.EventHandlingResult) bridgev2.EventHandlingResult {
++	// If the edit didn't reach Matrix, leave the request open for the backlog loop.
++	if !res.Success || evt.outcome == 0 {
++		return res
++	}
++	err := evt.wa.Main.DB.MediaRequest.SetStatus(ctx, evt.wa.UserLogin.ID, evt.targetID, evt.outcome, evt.outcomeReason)
++	if err != nil {
++		zerolog.Ctx(ctx).Err(err).Msg("Failed to save outcome of media request")
++	}
++	return res
++}
++
+ func (evt *WAMediaRetry) ConvertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message) (*bridgev2.ConvertedEdit, error) {
+ 	meta := existing[0].Metadata.(*waid.MessageMetadata)
+ 	if meta.DirectMediaMeta != nil {
+@@ -591,6 +618,7 @@ func (evt *WAMediaRetry) ConvertEdit(ctx context.Context, portal *bridgev2.Porta
+ 	} else if meta.FailedMediaMeta == nil {
+ 		return nil, fmt.Errorf("%w: message doesn't have media metadata", bridgev2.ErrIgnoringRemoteEvent)
+ 	}
++	evt.targetID = existing[0].ID
+ 	var mediaMeta msgconv.PreparedMedia
+ 	err := json.Unmarshal(meta.FailedMediaMeta, &mediaMeta)
+ 	if err != nil {
+@@ -622,10 +650,21 @@ func (evt *WAMediaRetry) ConvertEdit(ctx context.Context, portal *bridgev2.Porta
+ 	defer evt.wa.mediaRetryLock.Release(1)
+ 
+ 	mediaMeta.FailedKeys.DirectPath = retryData.GetDirectPath()
+-	return evt.wa.Main.MsgConv.MediaRetryToMatrix(ctx, &mediaMeta, evt.wa.Client, intent, portal, existing[0]), nil
++	edit, err := evt.wa.Main.MsgConv.MediaRetryToMatrix(ctx, &mediaMeta, evt.wa.Client, intent, portal, existing[0])
++	if err == nil {
++		evt.outcome = wadb.MediaBackfillRequestStatusBridged
++	} else {
++		evt.outcomeReason = err.Error()
++		if errors.Is(err, whatsmeow.ErrInvalidMediaHMAC) {
++			// The phone would encrypt it the same way again. Other errors may go away.
++			evt.outcome = wadb.MediaBackfillRequestStatusUnreadable
++		}
++	}
++	return edit, nil
+ }
+ 
+ var (
+-	_ bridgev2.RemoteEdit               = (*WAMediaRetry)(nil)
+-	_ bridgev2.RemoteEventWithTimestamp = (*WAMediaRetry)(nil)
++	_ bridgev2.RemoteEdit                  = (*WAMediaRetry)(nil)
++	_ bridgev2.RemoteEventWithTimestamp    = (*WAMediaRetry)(nil)
++	_ bridgev2.RemotePostHandlerWithResult = (*WAMediaRetry)(nil)
+ )
+diff --git a/pkg/connector/example-config.yaml b/pkg/connector/example-config.yaml
+index c09c85a..b1b5d33 100644
+--- a/pkg/connector/example-config.yaml
++++ b/pkg/connector/example-config.yaml
+@@ -131,6 +131,12 @@ history_sync:
+         request_local_time: 120
+         # Maximum number of media request responses to handle in parallel per user.
+         max_async_handle: 2
++        # Request media that is still missing again, one file per interval (e.g. 1m), starting with the
++        # newest. This covers requests that were lost in a restart or whose answer could not be handled.
++        # Each file is requested at most three times, a day apart, and never again once the phone says that
++        # it doesn't have it. The phone has to upload every file, so don't choose a short interval.
++        # 0 disables this.
++        backlog_interval: 0s
+     # Use on-demand history sync requests for fetching older messages?
+     # This only applies when using the backfill queue, never for forward backfills.
+     backwards_on_demand: false
+diff --git a/pkg/connector/mediabacklog.go b/pkg/connector/mediabacklog.go
+new file mode 100644
+index 0000000..6e765a1
+--- /dev/null
++++ b/pkg/connector/mediabacklog.go
+@@ -0,0 +1,114 @@
++package connector
++
++import (
++	"context"
++	"encoding/json"
++	"time"
++
++	"github.com/rs/zerolog"
++
++	"go.mau.fi/mautrix-whatsapp/pkg/connector/wadb"
++	"go.mau.fi/mautrix-whatsapp/pkg/msgconv"
++	"go.mau.fi/mautrix-whatsapp/pkg/waid"
++)
++
++const (
++	mediaBacklogStartDelay = 10 * time.Minute
++	mediaBacklogPeriod     = 24 * time.Hour
++	mediaRequestTimePrefix = "requested at "
++)
++
++// The request table has no column for the time and upstream leaves the error empty when sending succeeds.
++func formatMediaRequestTime(at time.Time) string {
++	return mediaRequestTimePrefix + at.UTC().Format(time.RFC3339)
++}
++
++func mediaRequestedRecently(req *wadb.MediaRequest, now time.Time) bool {
++	at, err := time.Parse(mediaRequestTimePrefix+time.RFC3339, req.Error)
++	return err == nil && now.Sub(at) < mediaBacklogPeriod
++}
++
++func nextMediaRetryStatus(status wadb.MediaBackfillRequestStatus) wadb.MediaBackfillRequestStatus {
++	if status < wadb.MediaBackfillRequestStatusRetried {
++		return wadb.MediaBackfillRequestStatusRetried
++	}
++	return status + 1
++}
++
++// mediaBacklogLoop requests media again that never made it to Matrix.
++func (wa *WhatsAppClient) mediaBacklogLoop(ctx context.Context) {
++	config := wa.Main.Config.HistorySync.MediaRequests
++	if !config.AutoRequestMedia || config.BacklogInterval <= 0 {
++		return
++	}
++	log := wa.UserLogin.Log.With().Str("loop", "media backlog").Logger()
++	ctx = log.WithContext(ctx)
++	delay := mediaBacklogStartDelay
++	for sleepContext(ctx, delay) {
++		wa.requestMediaBacklog(ctx, config.BacklogInterval)
++		// Shorter than the period, as a file is only due a full period after its own request.
++		delay = time.Hour
++	}
++}
++
++func (wa *WhatsAppClient) requestMediaBacklog(ctx context.Context, interval time.Duration) {
++	log := zerolog.Ctx(ctx)
++	backlog, err := wa.Main.DB.MediaRequest.GetBacklog(ctx, wa.UserLogin.ID)
++	if err != nil {
++		log.Err(err).Msg("Failed to get media backlog from database")
++		return
++	}
++	sent := 0
++	for _, req := range backlog {
++		if mediaRequestedRecently(req, time.Now()) {
++			continue
++		}
++		if sent == 0 {
++			log.Info().Int("missing_count", len(backlog)).Msg("Requesting missing media from phone again")
++		} else if !sleepContext(ctx, interval) {
++			return
++		}
++		if cli := wa.Client; cli == nil || !cli.IsLoggedIn() {
++			log.Debug().Msg("Pausing media backlog while not connected")
++			return
++		}
++		if len(req.MediaKey) == 0 && !wa.fillMediaKey(ctx, req) {
++			continue
++		}
++		wa.sendMediaRequestWithStatus(ctx, req, nextMediaRetryStatus(req.Status))
++		sent++
++	}
++	if sent > 0 {
++		log.Info().Int("sent_count", sent).Msg("Finished requesting missing media")
++	}
++}
++
++func (wa *WhatsAppClient) fillMediaKey(ctx context.Context, req *wadb.MediaRequest) bool {
++	log := zerolog.Ctx(ctx).With().Str("message_id", string(req.MessageID)).Logger()
++	msg, err := wa.Main.Bridge.DB.Message.GetPartByID(ctx, wa.UserLogin.ID, req.MessageID, "")
++	if err != nil {
++		log.Err(err).Msg("Failed to get message with missing media from database")
++		return false
++	} else if msg == nil {
++		return false
++	}
++	var meta msgconv.PreparedMedia
++	err = json.Unmarshal(msg.Metadata.(*waid.MessageMetadata).FailedMediaMeta, &meta)
++	if err != nil || meta.FailedKeys == nil || len(meta.FailedKeys.Key) == 0 {
++		log.Warn().Err(err).Msg("Message with missing media has no media key")
++		return false
++	}
++	req.MediaKey = meta.FailedKeys.Key
++	return true
++}
++
++func sleepContext(ctx context.Context, duration time.Duration) bool {
++	timer := time.NewTimer(duration)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return false
++	case <-timer.C:
++		return true
++	}
++}
+diff --git a/pkg/connector/mediabacklog_test.go b/pkg/connector/mediabacklog_test.go
+new file mode 100644
+index 0000000..d23bb23
+--- /dev/null
++++ b/pkg/connector/mediabacklog_test.go
+@@ -0,0 +1,195 @@
++package connector
++
++import (
++	"context"
++	"slices"
++	"testing"
++	"time"
++
++	_ "github.com/mattn/go-sqlite3"
++	"github.com/rs/zerolog"
++	"go.mau.fi/util/dbutil"
++	"go.mau.fi/whatsmeow/types"
++	"go.mau.fi/whatsmeow/types/events"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/database"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++	"maunium.net/go/mautrix/id"
++
++	"go.mau.fi/mautrix-whatsapp/pkg/connector/wadb"
++	"go.mau.fi/mautrix-whatsapp/pkg/msgconv"
++	"go.mau.fi/mautrix-whatsapp/pkg/waid"
++)
++
++const missingVoiceMessage = `{"type":"m.room.message","content":{"msgtype":"m.audio","body":"voice.ogg"},` +
++	`"whatsapp_media":{"key":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="},"type_description":"voice message"}`
++
++func newBacklogTestClient(t *testing.T) *WhatsAppClient {
++	t.Helper()
++	rawDB, err := dbutil.NewWithDialect("file:"+t.TempDir()+"/test.db?_foreign_keys=on", "sqlite3")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = rawDB.Close() })
++	wa := &WhatsAppConnector{}
++	db := database.New("whatsapp", wa.GetDBMetaTypes(), rawDB)
++	wa.Bridge = &bridgev2.Bridge{DB: db}
++	wa.DB = wadb.New("whatsapp", rawDB, zerolog.Nop())
++	ctx := context.Background()
++	for _, upgrade := range []func(context.Context) error{db.Upgrade, wa.DB.Upgrade} {
++		if err = upgrade(ctx); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for _, query := range []string{
++		`INSERT INTO "user" (bridge_id, mxid, management_room, access_token) VALUES ('whatsapp', '@me:example.com', '', '')`,
++		`INSERT INTO user_login (bridge_id, user_mxid, id, remote_name, remote_profile, space_room, metadata) VALUES
++			('whatsapp', '@me:example.com', '1', '', '{}', '', '{}'), ('whatsapp', '@me:example.com', '2', '', '{}', '', '{}')`,
++		`INSERT INTO ghost (bridge_id, id, name, avatar_id, avatar_hash, avatar_mxc, name_set, avatar_set, contact_info_set, is_bot, identifiers, metadata)
++			VALUES ('whatsapp', 'lid-9', '', '', '', '', false, false, false, false, '[]', '{}')`,
++	} {
++		if _, err = rawDB.Exec(ctx, query); err != nil {
++			t.Fatal(err)
++		}
++	}
++	return &WhatsAppClient{Main: wa, UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "1"}}}
++}
++
++func addTestPortal(t *testing.T, wa *WhatsAppClient, key networkid.PortalKey, logins ...networkid.UserLoginID) {
++	t.Helper()
++	ctx := context.Background()
++	if err := wa.Main.Bridge.DB.Portal.Insert(ctx, &database.Portal{PortalKey: key, Metadata: &waid.PortalMetadata{}}); err != nil {
++		t.Fatal(err)
++	}
++	for _, login := range logins {
++		if err := wa.Main.Bridge.DB.UserPortal.Put(ctx, &database.UserPortal{UserMXID: "@me:example.com", LoginID: login, Portal: key}); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func addTestMessage(t *testing.T, wa *WhatsAppClient, key networkid.PortalKey, msgID networkid.MessageID, day int, msgErr waid.MessageErrorType) *database.Message {
++	t.Helper()
++	msg := &database.Message{
++		ID: msgID, MXID: id.EventID("$" + string(msgID)), Room: key, SenderID: "lid-9", SenderMXID: "@wa_lid-9:example.com",
++		Timestamp: time.Date(2026, 7, day, 0, 0, 0, 0, time.UTC),
++		Metadata:  &waid.MessageMetadata{Error: msgErr, FailedMediaMeta: []byte(missingVoiceMessage)},
++	}
++	if err := wa.Main.Bridge.DB.Message.Insert(context.Background(), msg); err != nil {
++		t.Fatal(err)
++	}
++	return msg
++}
++
++func TestMediaBacklog(t *testing.T) {
++	ctx := context.Background()
++	wa := newBacklogTestClient(t)
++	dm := networkid.PortalKey{ID: "9@lid", Receiver: "1"}
++	otherDM := networkid.PortalKey{ID: "9@lid", Receiver: "2"}
++	group, otherGroup := networkid.PortalKey{ID: "1@g.us"}, networkid.PortalKey{ID: "2@g.us"}
++	addTestPortal(t, wa, dm, "1")
++	addTestPortal(t, wa, otherDM, "2")
++	addTestPortal(t, wa, group, "1", "2")
++	addTestPortal(t, wa, otherGroup, "2")
++
++	addRequest := func(msgID networkid.MessageID, status wadb.MediaBackfillRequestStatus) {
++		err := wa.Main.DB.MediaRequest.Put(ctx, &wadb.MediaRequest{UserLoginID: "1", MessageID: msgID, PortalKey: dm, MediaKey: []byte{1}, Status: status})
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	addTestMessage(t, wa, dm, "never-requested", 1, waid.MsgErrMediaNotFound)
++	addTestMessage(t, wa, group, "in-group", 2, waid.MsgErrMediaNotFound)
++	for i, status := range []wadb.MediaBackfillRequestStatus{
++		wadb.MediaBackfillRequestStatusRequested, wadb.MediaBackfillRequestStatusRequestFailed,
++		wadb.MediaBackfillRequestStatusRetried, wadb.MediaBackfillRequestStatusRetried + 1, wadb.MediaBackfillRequestStatusRetried + 2,
++		wadb.MediaBackfillRequestStatusNotOnPhone, wadb.MediaBackfillRequestStatusUnreadable,
++	} {
++		msgID := networkid.MessageID([]string{"requested", "send-failed", "retry-1", "retry-2", "retry-3", "not-on-phone", "unreadable"}[i])
++		addTestMessage(t, wa, dm, msgID, 3+i, waid.MsgErrMediaNotFound)
++		addRequest(msgID, status)
++	}
++	addTestMessage(t, wa, dm, "bridged", 20, waid.MsgNoError)
++	addRequest("bridged", wadb.MediaBackfillRequestStatusRequested)
++	addTestMessage(t, wa, otherDM, "other-login", 21, waid.MsgErrMediaNotFound)
++	addTestMessage(t, wa, otherGroup, "other-group", 22, waid.MsgErrMediaNotFound)
++
++	backlog, err := wa.Main.DB.MediaRequest.GetBacklog(ctx, "1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var got []string
++	for _, req := range backlog {
++		got = append(got, string(req.MessageID))
++	}
++	want := []string{"send-failed", "requested", "in-group", "never-requested", "retry-2", "retry-1"}
++	if !slices.Equal(got, want) {
++		t.Errorf("got backlog %v, want %v", got, want)
++	}
++	last := backlog[3]
++	if last.PortalKey != dm || last.UserLoginID != "1" || len(last.MediaKey) != 0 {
++		t.Errorf("unexpected request %+v", last)
++	}
++	if !wa.fillMediaKey(ctx, last) || len(last.MediaKey) != 32 {
++		t.Errorf("media key not taken from the message: %v", last.MediaKey)
++	}
++}
++
++func TestMediaRetryAttempts(t *testing.T) {
++	now := time.Now()
++	req := &wadb.MediaRequest{Status: wadb.MediaBackfillRequestStatusRequested}
++	if mediaRequestedRecently(req, now) {
++		t.Error("requests from before the upgrade must be due")
++	}
++	req.Error = formatMediaRequestTime(now.Add(-23 * time.Hour))
++	if !mediaRequestedRecently(req, now) || mediaRequestedRecently(req, now.Add(2*time.Hour)) {
++		t.Error("requests must be due after a day")
++	}
++	attempts := 0
++	for status := req.Status; status < wadb.MediaBackfillRequestStatusRetried+wadb.MaxMediaBacklogRetries-1; attempts++ {
++		status = nextMediaRetryStatus(status)
++	}
++	if attempts != wadb.MaxMediaBacklogRetries {
++		t.Errorf("got %d attempts, want %d", attempts, wadb.MaxMediaBacklogRetries)
++	}
++}
++
++func TestMediaRetryNotOnPhone(t *testing.T) {
++	ctx := context.Background()
++	wa := newBacklogTestClient(t)
++	dm := networkid.PortalKey{ID: "9@lid", Receiver: "1"}
++	addTestPortal(t, wa, dm, "1")
++	msg := addTestMessage(t, wa, dm, "gone", 1, waid.MsgErrMediaNotFound)
++	err := wa.Main.DB.MediaRequest.Put(ctx, &wadb.MediaRequest{UserLoginID: "1", MessageID: msg.ID, PortalKey: dm, Status: wadb.MediaBackfillRequestStatusRequested})
++	if err != nil {
++		t.Fatal(err)
++	}
++	evt := &WAMediaRetry{MediaRetry: &events.MediaRetry{MessageID: types.MessageID("gone"), Error: &events.MediaRetryError{Code: 2}}, wa: wa}
++	edit, err := evt.ConvertEdit(ctx, nil, nil, []*database.Message{msg})
++	if err != nil {
++		t.Fatal(err)
++	}
++	part := edit.ModifiedParts[0]
++	if want := "Old voice message. Not available: your phone doesn't have the file anymore."; part.Content.Body != want {
++		t.Errorf("got notice %q, want %q", part.Content.Body, want)
++	}
++	if part.Extra[msgconv.MediaStateField] != msgconv.MediaStateNotOnPhone {
++		t.Errorf("got state %v", part.Extra)
++	}
++
++	backlogSize := func() int {
++		backlog, err := wa.Main.DB.MediaRequest.GetBacklog(ctx, "1")
++		if err != nil {
++			t.Fatal(err)
++		}
++		return len(backlog)
++	}
++	evt.PostHandleWithResult(ctx, nil, bridgev2.EventHandlingResultFailed)
++	if backlogSize() != 1 {
++		t.Error("outcome was saved even though the notice didn't reach Matrix")
++	}
++	evt.PostHandleWithResult(ctx, nil, bridgev2.EventHandlingResultSuccess)
++	if backlogSize() != 0 {
++		t.Error("media that isn't on the phone would be requested again")
++	}
++}
+diff --git a/pkg/connector/mediarequest.go b/pkg/connector/mediarequest.go
+index 6a30cf6..4c5a92c 100644
+--- a/pkg/connector/mediarequest.go
++++ b/pkg/connector/mediarequest.go
+@@ -116,35 +116,46 @@ func (wa *WhatsAppClient) sendMediaRequests(ctx context.Context) {
+ }
+ 
+ func (wa *WhatsAppClient) sendMediaRequest(ctx context.Context, req *wadb.MediaRequest) {
++	wa.sendMediaRequestWithStatus(ctx, req, wadb.MediaBackfillRequestStatusRequested)
++}
++
++func (wa *WhatsAppClient) sendMediaRequestWithStatus(ctx context.Context, req *wadb.MediaRequest, sentStatus wadb.MediaBackfillRequestStatus) {
+ 	log := zerolog.Ctx(ctx).With().Str("action", "send media request").Str("message_id", string(req.MessageID)).Logger()
+-	defer func() {
++	save := func() {
+ 		err := wa.Main.DB.MediaRequest.Put(ctx, req)
+ 		if err != nil {
+ 			log.Err(err).Msg("Failed to save media request status")
+ 		}
+-	}()
++	}
+ 	msg, err := wa.Main.Bridge.DB.Message.GetPartByID(ctx, wa.UserLogin.ID, req.MessageID, "")
+ 	if err != nil {
+ 		log.Err(err).Msg("Failed to get media retry target message from database")
+ 		req.Status = wadb.MediaBackfillRequestStatusRequestSkipped
++		save()
+ 		return
+ 	} else if msg == nil {
+ 		log.Warn().Msg("Media retry target message not found in database")
+ 		req.Status = wadb.MediaBackfillRequestStatusRequestSkipped
++		save()
+ 		return
+ 	} else if msg.Metadata.(*waid.MessageMetadata).Error != waid.MsgErrMediaNotFound {
+ 		log.Debug().Msg("Not sending media retry for message that doesn't have media error")
+ 		req.Status = wadb.MediaBackfillRequestStatusRequestSkipped
++		save()
+ 		return
+ 	}
++	// Save before sending so that this can't overwrite the outcome if the phone answers quickly.
++	req.Status = sentStatus
++	req.Error = formatMediaRequestTime(time.Now())
++	save()
+ 	err = wa.sendMediaRequestDirect(ctx, req.MessageID, req.MediaKey)
+ 	if err != nil {
+ 		log.Err(err).Msg("Failed to send media retry request")
+ 		req.Status = wadb.MediaBackfillRequestStatusRequestFailed
+ 		req.Error = err.Error()
++		save()
+ 	} else {
+ 		log.Debug().Msg("Sent media retry request")
+-		req.Status = wadb.MediaBackfillRequestStatusRequested
+ 	}
+ }
+ 
+diff --git a/pkg/connector/wadb/mediarequest.go b/pkg/connector/wadb/mediarequest.go
+index 86c099e..a6b58cf 100644
+--- a/pkg/connector/wadb/mediarequest.go
++++ b/pkg/connector/wadb/mediarequest.go
+@@ -14,8 +14,18 @@ const (
+ 	MediaBackfillRequestStatusRequested      MediaBackfillRequestStatus = 1
+ 	MediaBackfillRequestStatusRequestFailed  MediaBackfillRequestStatus = 2
+ 	MediaBackfillRequestStatusRequestSkipped MediaBackfillRequestStatus = 3
++
++	// 100+n means that the backlog loop has sent n+1 more requests without a usable answer so far.
++	MediaBackfillRequestStatusRetried MediaBackfillRequestStatus = 100
++	// The statuses below are final.
++	MediaBackfillRequestStatusBridged    MediaBackfillRequestStatus = 200
++	MediaBackfillRequestStatusNotOnPhone MediaBackfillRequestStatus = 201
++	MediaBackfillRequestStatusUnreadable MediaBackfillRequestStatus = 202
+ )
+ 
++// MaxMediaBacklogRetries is how often the backlog loop requests the same media.
++const MaxMediaBacklogRetries = 3
++
+ type MediaRequestQuery struct {
+ 	BridgeID networkid.BridgeID
+ 	*dbutil.QueryHelper[*MediaRequest]
+@@ -44,6 +54,28 @@ const (
+ 		DELETE FROM whatsapp_media_backfill_request
+ 		WHERE bridge_id=$1 AND user_login_id=$2 AND message_id=$3
+ 	`
++	setMediaRequestStatusQuery = `
++		UPDATE whatsapp_media_backfill_request SET status=$4, error=$5
++		WHERE bridge_id=$1 AND user_login_id=$2 AND message_id=$3
++	`
++	// Messages are the source of truth here: requests that were still in memory when the bridge
++	// stopped have no row in the request table. Newest first, as the phone is most likely to have those.
++	getMediaBacklogQuery = `
++		SELECT message.bridge_id, CAST($2 AS TEXT), message.id, message.room_id, message.room_receiver,
++		       req.media_key, COALESCE(req.status, 0), COALESCE(req.error, '')
++		FROM message
++		LEFT JOIN whatsapp_media_backfill_request req
++			ON req.bridge_id=message.bridge_id AND req.user_login_id=$2 AND req.message_id=message.id
++				AND req.portal_receiver=message.room_receiver
++		WHERE message.bridge_id=$1 AND message.part_id='' AND message.metadata->>'error'='media_not_found'
++			AND (message.room_receiver=$2 OR (message.room_receiver='' AND EXISTS (
++				SELECT 1 FROM user_portal
++				WHERE user_portal.bridge_id=message.bridge_id AND user_portal.login_id=$2
++					AND user_portal.portal_id=message.room_id AND user_portal.portal_receiver=''
++			)))
++			AND COALESCE(req.status, 0)<$3
++		ORDER BY COALESCE(req.status, 0)>=100, message.timestamp DESC
++	`
+ 	getAllUnrequestedMediaRequestsForUserLoginQuery = `
+ 		SELECT bridge_id, user_login_id, message_id, portal_id, portal_receiver, media_key, status, error
+ 		FROM whatsapp_media_backfill_request
+@@ -60,6 +92,17 @@ func (mrq *MediaRequestQuery) Delete(ctx context.Context, loginID networkid.User
+ 	return mrq.Exec(ctx, deleteMediaRequestQuery, mrq.BridgeID, loginID, messageID)
+ }
+ 
++// SetStatus records what became of a request. It does nothing if the media was never requested.
++func (mrq *MediaRequestQuery) SetStatus(ctx context.Context, loginID networkid.UserLoginID, messageID networkid.MessageID, status MediaBackfillRequestStatus, reason string) error {
++	return mrq.Exec(ctx, setMediaRequestStatusQuery, mrq.BridgeID, loginID, messageID, status, reason)
++}
++
++// GetBacklog returns all media that is still missing on Matrix and may be requested from the phone again.
++func (mrq *MediaRequestQuery) GetBacklog(ctx context.Context, loginID networkid.UserLoginID) ([]*MediaRequest, error) {
++	lastRetry := MediaBackfillRequestStatusRetried + MaxMediaBacklogRetries - 1
++	return mrq.QueryMany(ctx, getMediaBacklogQuery, mrq.BridgeID, loginID, lastRetry)
++}
++
+ func (mrq *MediaRequestQuery) GetUnrequestedForUserLogin(ctx context.Context, loginID networkid.UserLoginID) ([]*MediaRequest, error) {
+ 	return mrq.QueryMany(ctx, getAllUnrequestedMediaRequestsForUserLoginQuery, mrq.BridgeID, loginID)
+ }
+diff --git a/pkg/msgconv/from-whatsapp.go b/pkg/msgconv/from-whatsapp.go
+index 81e7d69..115f06c 100644
+--- a/pkg/msgconv/from-whatsapp.go
++++ b/pkg/msgconv/from-whatsapp.go
+@@ -51,6 +51,7 @@ const (
+ 	contextKeyPortal
+ 	contextKeyPartID
+ 	ContextKeyEditTargetID
++	contextKeyMediaReupload
+ )
+ 
+ func getClient(ctx context.Context) *whatsmeow.Client {
+diff --git a/pkg/msgconv/mediareupload.go b/pkg/msgconv/mediareupload.go
+new file mode 100644
+index 0000000..9ac4c38
+--- /dev/null
++++ b/pkg/msgconv/mediareupload.go
+@@ -0,0 +1,128 @@
++package msgconv
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++
++	"github.com/rs/zerolog"
++	"go.mau.fi/util/exos"
++	"go.mau.fi/whatsmeow"
++	"go.mau.fi/whatsmeow/util/cbcutil"
++	"go.mau.fi/whatsmeow/util/hkdfutil"
++)
++
++// MediaStateField tells clients that can't rely on the wording of a notice what became of old media.
++const MediaStateField = "io.github.bierdav.whatsapp.media_state"
++
++type MediaState string
++
++const (
++	// MediaStateNotOnPhone means the phone answered that it doesn't have the file anymore. This is permanent.
++	MediaStateNotOnPhone MediaState = "not_on_phone"
++	// MediaStateFailed means the phone answered, but the file could not be bridged.
++	MediaStateFailed MediaState = "failed"
++)
++
++const mediaMACLength = 10
++
++type mediaFileDownloader interface {
++	DownloadToFile(ctx context.Context, msg whatsmeow.DownloadableMessage, file whatsmeow.File) error
++}
++
++// downloadReuploadedToFile downloads media that the phone uploaded again after a media retry request.
++//
++// The phone encrypts the copy it has now, which often isn't byte for byte the file that was sent
++// originally. Its ciphertext hash then never matches the hash in the message, and whatsmeow gives up
++// before looking at the MAC. The MAC is keyed with the media key from the message, so it proves on its
++// own that the file comes from someone who has that key.
++func downloadReuploadedToFile(ctx context.Context, client mediaFileDownloader, message whatsmeow.DownloadableMessage, file whatsmeow.File) error {
++	err := client.DownloadToFile(ctx, message, file)
++	if !errors.Is(err, whatsmeow.ErrInvalidMediaEncSHA256) {
++		return err
++	}
++	// whatsmeow leaves the complete ciphertext and MAC in the file in this case.
++	err = decryptReuploadedFile(file, message.GetMediaKey(), whatsmeow.GetMediaType(message))
++	if err != nil {
++		return fmt.Errorf("re-uploaded file differs from the original and can't be authenticated: %w", err)
++	}
++	zerolog.Ctx(ctx).Debug().Msg("Accepted re-uploaded media with a different ciphertext hash based on its MAC")
++	return nil
++}
++
++func decryptReuploadedFile(file whatsmeow.File, mediaKey []byte, mediaType whatsmeow.MediaType) error {
++	if len(mediaKey) != 32 {
++		return fmt.Errorf("unexpected media key length %d", len(mediaKey))
++	}
++	expanded := hkdfutil.SHA256(mediaKey, nil, []byte(mediaType), 112)
++	iv, cipherKey, macKey := expanded[:16], expanded[16:48], expanded[48:80]
++	stat, err := file.Stat()
++	if err != nil {
++		return fmt.Errorf("failed to stat file: %w", err)
++	}
++	size := stat.Size() - mediaMACLength
++	if size <= 0 {
++		return whatsmeow.ErrTooShortFile
++	}
++	mac := make([]byte, mediaMACLength)
++	if _, err = file.ReadAt(mac, size); err != nil {
++		return fmt.Errorf("failed to read MAC: %w", err)
++	}
++	hasher := hmac.New(sha256.New, macKey)
++	hasher.Write(iv)
++	if _, err = io.Copy(hasher, io.NewSectionReader(file, 0, size)); err != nil {
++		return fmt.Errorf("failed to read file: %w", err)
++	} else if !hmac.Equal(hasher.Sum(nil)[:mediaMACLength], mac) {
++		return whatsmeow.ErrInvalidMediaHMAC
++	} else if err = file.Truncate(size); err != nil {
++		return fmt.Errorf("failed to remove MAC: %w", err)
++	} else if _, err = file.Seek(0, io.SeekStart); err != nil {
++		return fmt.Errorf("failed to seek to start of file: %w", err)
++	} else if err = cbcutil.DecryptFile(cipherKey, iv, file); err != nil {
++		return fmt.Errorf("failed to decrypt file: %w", err)
++	}
++	return nil
++}
++
++func downloadReuploaded(ctx context.Context, client mediaFileDownloader, message whatsmeow.DownloadableMessage) ([]byte, error) {
++	file, cleanup, err := exos.CreateTemp("mautrix-whatsapp-reupload")
++	if err != nil {
++		return nil, fmt.Errorf("failed to create temporary file: %w", err)
++	}
++	defer cleanup()
++	err = downloadReuploadedToFile(ctx, client, message, file)
++	if err != nil && !errors.Is(err, whatsmeow.ErrInvalidMediaSHA256) {
++		return nil, err
++	}
++	if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
++		return nil, fmt.Errorf("failed to seek to start of file: %w", seekErr)
++	}
++	data, readErr := io.ReadAll(file)
++	if readErr != nil {
++		return nil, fmt.Errorf("failed to read file: %w", readErr)
++	}
++	return data, err
++}
++
++func isMediaReupload(ctx context.Context) bool {
++	reupload, _ := ctx.Value(contextKeyMediaReupload).(bool)
++	return reupload
++}
++
++func downloadAttachment(ctx context.Context, client *whatsmeow.Client, message whatsmeow.DownloadableMessage) ([]byte, error) {
++	if isMediaReupload(ctx) {
++		return downloadReuploaded(ctx, client, message)
++	}
++	return client.Download(ctx, message)
++}
++
++func downloadAttachmentToFile(ctx context.Context, client *whatsmeow.Client, message whatsmeow.DownloadableMessage, file *os.File) error {
++	if isMediaReupload(ctx) {
++		return downloadReuploadedToFile(ctx, client, message, file)
++	}
++	return client.DownloadToFile(ctx, message, file)
++}
+diff --git a/pkg/msgconv/mediareupload_test.go b/pkg/msgconv/mediareupload_test.go
+new file mode 100644
+index 0000000..2b1e623
+--- /dev/null
++++ b/pkg/msgconv/mediareupload_test.go
+@@ -0,0 +1,139 @@
++package msgconv
++
++import (
++	"bytes"
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"testing"
++
++	"go.mau.fi/whatsmeow"
++	"go.mau.fi/whatsmeow/store"
++	"go.mau.fi/whatsmeow/util/cbcutil"
++	"go.mau.fi/whatsmeow/util/hkdfutil"
++	"maunium.net/go/mautrix/bridgev2/database"
++	"maunium.net/go/mautrix/event"
++
++	"go.mau.fi/mautrix-whatsapp/pkg/waid"
++)
++
++// urlDownloader is whatsmeow's own download code with a fixed URL instead of the media host lookup.
++type urlDownloader struct {
++	client *whatsmeow.Client
++	url    string
++}
++
++func (d urlDownloader) DownloadToFile(ctx context.Context, msg whatsmeow.DownloadableMessage, file whatsmeow.File) error {
++	return d.client.DangerousInternals().DownloadAndDecryptToFile(
++		ctx, d.url, msg.GetMediaKey(), whatsmeow.GetMediaType(msg), msg.GetFileEncSHA256(), msg.GetFileSHA256(), file,
++	)
++}
++
++func encryptMedia(t *testing.T, key []byte, mediaType whatsmeow.MediaType, plaintext []byte) []byte {
++	t.Helper()
++	expanded := hkdfutil.SHA256(key, nil, []byte(mediaType), 112)
++	ciphertext, err := cbcutil.Encrypt(expanded[16:48], expanded[:16], plaintext)
++	if err != nil {
++		t.Fatal(err)
++	}
++	mac := hmac.New(sha256.New, expanded[48:80])
++	mac.Write(expanded[:16])
++	mac.Write(ciphertext)
++	return append(ciphertext, mac.Sum(nil)[:mediaMACLength]...)
++}
++
++func hash(data []byte) []byte {
++	sum := sha256.Sum256(data)
++	return sum[:]
++}
++
++func TestDownloadReuploaded(t *testing.T) {
++	key := bytes.Repeat([]byte{7}, 32)
++	original := bytes.Repeat([]byte("original voice message "), 40)
++	// Longer than the decryption buffer, and not the size from the message.
++	reencoded := bytes.Repeat([]byte("the phone's current copy "), 5000)
++	originalFile := encryptMedia(t, key, whatsmeow.MediaAudio, original)
++	reencodedFile := encryptMedia(t, key, whatsmeow.MediaAudio, reencoded)
++	tampered := bytes.Clone(reencodedFile)
++	tampered[100] ^= 1
++
++	for _, tc := range []struct {
++		name   string
++		served []byte
++		status int
++		want   []byte
++		err    error
++	}{
++		{name: "same file", served: originalFile, want: original},
++		{name: "different file with the same media key", served: reencodedFile, want: reencoded},
++		{name: "tampered file", served: tampered, err: whatsmeow.ErrInvalidMediaHMAC},
++		{name: "file with another media key", served: encryptMedia(t, bytes.Repeat([]byte{8}, 32), whatsmeow.MediaAudio, original), err: whatsmeow.ErrInvalidMediaHMAC},
++		{name: "file of another media type", served: encryptMedia(t, key, whatsmeow.MediaImage, original), err: whatsmeow.ErrInvalidMediaHMAC},
++		{name: "expired file", status: http.StatusGone, err: whatsmeow.ErrMediaDownloadFailedWith410},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++				if tc.status != 0 {
++					w.WriteHeader(tc.status)
++				}
++				_, _ = w.Write(tc.served)
++			}))
++			defer server.Close()
++			message := &FailedMediaKeys{
++				Key: key, Type: whatsmeow.MediaAudio, Length: uint64(len(original)),
++				SHA256: hash(original), EncSHA256: hash(originalFile),
++			}
++			client := urlDownloader{client: whatsmeow.NewClient(&store.Device{}, nil), url: server.URL}
++
++			data, err := downloadReuploaded(context.Background(), client, message)
++			if !errors.Is(err, tc.err) || !bytes.Equal(data, tc.want) {
++				t.Errorf("in memory: got %d bytes and error %v, want %d bytes and error %v", len(data), err, len(tc.want), tc.err)
++			}
++
++			file, err := os.Create(t.TempDir() + "/media")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer file.Close()
++			err = downloadReuploadedToFile(context.Background(), client, message, file)
++			if !errors.Is(err, tc.err) {
++				t.Errorf("to file: got error %v, want %v", err, tc.err)
++			}
++			if got, _ := os.ReadFile(file.Name()); tc.err == nil && !bytes.Equal(got, tc.want) {
++				t.Errorf("to file: got %d bytes, want %d", len(got), len(tc.want))
++			}
++		})
++	}
++}
++
++func TestMediaRetryEdit(t *testing.T) {
++	newMedia := func() *PreparedMedia {
++		return &PreparedMedia{
++			Type:                event.EventMessage,
++			MessageEventContent: &event.MessageEventContent{MsgType: event.MsgAudio, Body: "voice.ogg", FileName: "voice.ogg"},
++			TypeDescription:     "voice message",
++		}
++	}
++	newMessage := func() *database.Message {
++		return &database.Message{Metadata: &waid.MessageMetadata{
++			SenderDeviceID: 3, Error: waid.MsgErrMediaNotFound, FailedMediaMeta: []byte(`{}`),
++		}}
++	}
++	mc := &MessageConverter{}
++
++	part := mc.makeMediaRetryEdit(context.Background(), newMedia(), newMessage(), nil).ModifiedParts[0]
++	meta := part.Part.Metadata.(*waid.MessageMetadata)
++	if part.Content.MsgType != event.MsgAudio || meta.Error != waid.MsgNoError || meta.SenderDeviceID != 3 {
++		t.Errorf("bridged media still counts as missing: %s, %+v", part.Content.MsgType, meta)
++	}
++
++	part = mc.makeMediaRetryEdit(context.Background(), newMedia(), newMessage(), whatsmeow.ErrInvalidMediaHMAC).ModifiedParts[0]
++	meta = part.Part.Metadata.(*waid.MessageMetadata)
++	if part.Content.MsgType != event.MsgNotice || part.Extra[MediaStateField] != MediaStateFailed || meta.Error != waid.MsgErrMediaNotFound {
++		t.Errorf("failure not reported: %s, %v, %+v", part.Content.MsgType, part.Extra, meta)
++	}
++}
+diff --git a/pkg/msgconv/wa-media.go b/pkg/msgconv/wa-media.go
+index ce601d2..77500fe 100644
+--- a/pkg/msgconv/wa-media.go
++++ b/pkg/msgconv/wa-media.go
+@@ -359,14 +359,20 @@ func (mc *MessageConverter) MediaRetryToMatrix(
+ 	intent bridgev2.MatrixAPI,
+ 	portal *bridgev2.Portal,
+ 	existingPart *database.Message,
+-) *bridgev2.ConvertedEdit {
++) (*bridgev2.ConvertedEdit, error) {
+ 	ctx = context.WithValue(ctx, contextKeyClient, client)
+ 	ctx = context.WithValue(ctx, contextKeyIntent, intent)
+ 	ctx = context.WithValue(ctx, contextKeyPortal, portal)
++	ctx = context.WithValue(ctx, contextKeyMediaReupload, true)
+ 	err := mc.reuploadWhatsAppAttachment(ctx, part.FailedKeys, part)
++	return mc.makeMediaRetryEdit(ctx, part, existingPart, err), err
++}
++
++func (mc *MessageConverter) makeMediaRetryEdit(ctx context.Context, part *PreparedMedia, existingPart *database.Message, err error) *bridgev2.ConvertedEdit {
+ 	var updatedPart *bridgev2.ConvertedMessagePart
+ 	if err != nil {
+ 		updatedPart = mc.makeMediaFailure(ctx, part, nil, err)
++		updatedPart.Extra = map[string]any{MediaStateField: MediaStateFailed}
+ 	} else {
+ 		// Event type can't be changed when editing, so turn stickers into images
+ 		if part.Type == event.EventSticker {
+@@ -376,6 +382,10 @@ func (mc *MessageConverter) MediaRetryToMatrix(
+ 			Type:    event.EventMessage,
+ 			Content: part.MessageEventContent,
+ 			Extra:   part.Extra,
++			// Clear the error so that the media isn't requested again.
++			DBMetadata: &waid.MessageMetadata{
++				SenderDeviceID: existingPart.Metadata.(*waid.MessageMetadata).SenderDeviceID,
++			},
+ 		}
+ 	}
+ 	return &bridgev2.ConvertedEdit{
+@@ -399,7 +409,7 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
+ 	if part.Info.Size > uploadFileThreshold {
+ 		var err error
+ 		part.URL, part.File, err = intent.UploadMediaStream(ctx, roomID, -1, true, func(file io.Writer) (*bridgev2.FileStreamResult, error) {
+-			err := client.DownloadToFile(ctx, message, file.(*os.File))
++			err := downloadAttachmentToFile(ctx, client, message, file.(*os.File))
+ 			if errors.Is(err, whatsmeow.ErrInvalidMediaSHA256) {
+ 				zerolog.Ctx(ctx).Warn().Err(err).Msg("Mismatching media checksums in message. Ignoring because WhatsApp seems to ignore them too")
+ 			} else if err != nil {
+@@ -410,6 +420,11 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
+ 				n, _ := file.(*os.File).ReadAt(header, 0)
+ 				part.Info.MimeType = http.DetectContentType(header[:n])
+ 			}
++			if isMediaReupload(ctx) {
++				if stat, statErr := file.(*os.File).Stat(); statErr == nil {
++					part.Info.Size = int(stat.Size())
++				}
++			}
+ 			part.FillFileName()
+ 			return &bridgev2.FileStreamResult{
+ 				FileName: part.FileName,
+@@ -420,7 +435,7 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
+ 			return err
+ 		}
+ 	} else {
+-		data, err := client.Download(ctx, message)
++		data, err := downloadAttachment(ctx, client, message)
+ 		if errors.Is(err, whatsmeow.ErrInvalidMediaSHA256) {
+ 			zerolog.Ctx(ctx).Warn().Err(err).Msg("Mismatching media checksums in message. Ignoring because WhatsApp seems to ignore them too")
+ 		} else if err != nil {
