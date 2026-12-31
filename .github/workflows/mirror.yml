@@ -136,7 +136,8 @@ jobs:
               uname -m
               mautrix-whatsapp --version
               mautrix-whatsapp -e -c /tmp/config.yaml
-              grep group_name_suffix /tmp/config.yaml'
+              grep group_name_suffix /tmp/config.yaml
+              grep backlog_interval /tmp/config.yaml'
           done
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$TAG"
